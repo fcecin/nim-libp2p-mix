@@ -20,6 +20,7 @@ static:
   doAssert declared(buildCoverPacket)
   doAssert declared(sendCoverPacket)
   doAssert declared(sendSurbReply)
+  doAssert declared(resolveAndSetLocalMultiAddr)
   doAssert declared(MixKeyRing)
   doAssert declared(acceptanceWindow)
   doAssert declared(setKeyHandler)
