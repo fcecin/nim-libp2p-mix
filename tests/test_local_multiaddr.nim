@@ -4,7 +4,7 @@
 {.used.}
 
 import chronos, results, sequtils
-import libp2p/[multiaddress, peerid, switch]
+import libp2p/[multiaddress, nameresolving/mockresolver, peerid, switch]
 import
   libp2p_mix/[
     mix_protocol, mix_node, sphinx, serialization, multiaddr, tag_manager, curve25519,
@@ -143,3 +143,92 @@ suite "setLocalMultiAddr":
     let selfMa = selfMultiAddrFromPath(built.packet, built.firstHopPeerId, infos)
 
     check selfMa == updated
+
+suite "resolveAndSetLocalMultiAddr":
+  const NoIpv4Error = "no IPv4 TCP or QUIC-v1 address resolved from DNS multiaddress"
+
+  asyncTest "a relay route with a DNS name becomes the self hop of a SURB":
+    let (nodes, infos) = await setupNodesWithInfos(PathLength + 2)
+    startAndDeferStop(nodes)
+
+    let
+      mix = nodes[0]
+      resolver = MockResolver.new()
+      relayId = PeerId.random(rng()).expect("could not generate peerId")
+      route = "/tcp/4001/p2p/" & $relayId & "/p2p-circuit"
+      named = MultiAddress.init("/dns4/relay.example.org" & route).tryGet()
+      expected = MultiAddress.init("/ip4/203.0.113.7" & route).tryGet()
+    resolver.ipResponses[("relay.example.org", false)] = @["203.0.113.7"]
+    mix.switch.nameResolver = resolver
+
+    let resolved = await mix.resolveAndSetLocalMultiAddr(named)
+    check:
+      resolved.expect("resolved address") == expected
+      mix.localMixPubInfo().expect("local mix info").multiAddr == expected
+
+    # The path of the SURB can use only infos[3] and infos[4].
+    # So the test has the private key of each hop.
+    let destinationInfo = infos[2]
+    replacePool(
+      mix,
+      @[
+        infos[3].toMixPubInfo(), infos[4].toMixPubInfo(), destinationInfo.toMixPubInfo()
+      ],
+    )
+    let surb = mix
+      .createSurb(MixDestination.exitNode(destinationInfo.peerId))
+      .expect("create SURB").surb
+    let firstHopPeerId =
+      bytesToMultiAddr(surb.hop.get()).expect("decode SURB first hop")[0]
+    let packetBytes = useSURB(surb, newSeq[byte](MessageSize)).serialize()
+    check selfMultiAddrFromPath(packetBytes, firstHopPeerId, infos) == expected
+
+  asyncTest "a failed resolution keeps the previous address":
+    let
+      mix = (await setupMixNodes(1))[0]
+      previous = MultiAddress.init("/ip4/203.0.113.10/tcp/9000").tryGet()
+      resolver = MockResolver.new()
+    check mix.setLocalMultiAddr(previous).isOk
+    resolver.ipResponses[("relay.example.org", false)] = @["203.0.113.7"]
+
+    for (nameResolver, address, failure) in [
+      (
+        MockResolver(nil),
+        "/dns4/relay.example.org/tcp/4001",
+        "no name resolver configured for DNS multiaddress",
+      ),
+      (resolver, "/dns4/unknown.example.org/tcp/4001", NoIpv4Error),
+      # This name resolves, but a hop cannot hold the RSA peer ID of the relay.
+      (
+        resolver,
+        "/dns4/relay.example.org/tcp/4001" &
+          "/p2p/QmcycySVeRSftFQGM392xCqDh6UUbhSU9ykNpxrFBPX3gJ/p2p-circuit",
+        "invalid local multiaddress: unsupported PeerId key type, " &
+          "only Secp256k1 keys are supported",
+      ),
+    ]:
+      mix.switch.nameResolver = nameResolver
+      let resolved =
+        await mix.resolveAndSetLocalMultiAddr(MultiAddress.init(address).tryGet())
+      check:
+        resolved.errorOr("") == failure
+        mix.localMixPubInfo().expect("local mix info").multiAddr == previous
+
+  asyncTest "a cancelled resolution keeps the previous address":
+    let
+      mix = (await setupMixNodes(1))[0]
+      previous = MultiAddress.init("/ip4/203.0.113.10/tcp/9000").tryGet()
+      resolver = HoldingResolver.new()
+    check mix.setLocalMultiAddr(previous).isOk
+    resolver.ipResponses[("relay.example.org", false)] = @["203.0.113.7"]
+    mix.switch.nameResolver = resolver
+
+    let resolving = mix.resolveAndSetLocalMultiAddr(
+      MultiAddress.init("/dns4/relay.example.org/tcp/4001").tryGet()
+    )
+    check resolver.openLookups == 1
+    await resolving.cancelAndWait()
+    check:
+      resolving.cancelled()
+      resolver.openLookups == 0
+      mix.localMixPubInfo().expect("local mix info").multiAddr == previous

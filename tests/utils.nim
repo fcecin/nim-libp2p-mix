@@ -9,6 +9,7 @@ import
   libp2p/
     [protocols/ping, peerid, multiaddress, switch, builders, crypto/crypto, crypto/secp]
 import libp2p/[connmanager, muxers/muxer, peeraddrpolicy, stream/connection]
+import libp2p/nameresolving/mockresolver
 import libp2p_mix
 import libp2p_mix/mix_protocol
 import libp2p_mix/spam_protection
@@ -285,6 +286,27 @@ proc close*(hold: HoldingServer) {.async.} =
   for connection in hold.connections:
     await connection.closeWait()
   await hold.server.closeWait()
+
+type HoldingResolver* = ref object of MockResolver
+  ## A name resolver that gives no answer before a test fires `answer`.
+  answer*: AsyncEvent
+  lookups*: int ## The number of lookups that started.
+  openLookups*: int ## The number of lookups that started and did not end.
+
+proc new*(T: typedesc[HoldingResolver]): T =
+  T(answer: newAsyncEvent())
+
+method resolveIp*(
+    self: HoldingResolver, address: string, port: Port, domain = Domain.AF_UNSPEC
+): Future[seq[TransportAddress]] {.
+    async: (raises: [CancelledError, TransportAddressError])
+.} =
+  self.lookups.inc()
+  self.openLookups.inc()
+  defer:
+    self.openLookups.dec()
+  await self.answer.wait()
+  await procCall resolveIp(MockResolver(self), address, port, domain)
 
 proc errorCount*(role, reason: string): float64 =
   ## The count of `mix_messages_error` for `role` and `reason`. 0 before the
