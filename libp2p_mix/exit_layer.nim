@@ -93,13 +93,14 @@ proc runHandler(
     await exitConn.close()
 
   var hasHandler: bool = false
+  let protoCodec = ProtoCodec(codec)
   # This is a copy, because `mount` and `unmount` can change the list during an `await`.
   let handlers = self.switch.ms.handlers
   for handler in handlers:
-    if codec in handler.protos:
+    if protoCodec in handler.protos:
       try:
         hasHandler = true
-        await handler.protocol.handler(exitConn, codec)
+        await handler.protocol.handler(exitConn, protoCodec)
       except CancelledError as e:
         raise e
       except CatchableError as e:
@@ -139,7 +140,7 @@ proc fwdRequest(
 
   var response: seq[byte]
   try:
-    let destConn = await self.switch.dial(destPeerId, @[destAddr], codec)
+    let destConn = await self.switch.dial(destPeerId, @[destAddr], ProtoCodec(codec))
     defer:
       await destConn.close()
     # message is `sink seq[byte]` and isn't read after this; move() lets

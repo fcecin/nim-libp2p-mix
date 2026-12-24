@@ -333,7 +333,7 @@ proc startDial(
 ): HopDial =
   ## Start the one dial of `pid` that concurrent callers of `getConn` share, and
   ## keep it in `dialing` until it finishes.
-  let dial = mixProto.switch.dial(pid, addrs, codecs)
+  let dial = mixProto.switch.dial(pid, addrs, codecs.mapIt(ProtoCodec(it)))
   mixProto.dialing[pid] = (dial: dial, addrs: addrs)
   dial.addCallback(
     proc(_: pointer) {.gcsafe, raises: [].} =
@@ -2198,9 +2198,9 @@ proc init*(
   mixProto.exitLayer =
     ExitLayer.init(switch, onReplyDialer, mixProto.destReadBehaviors, surbHoldTime)
 
-  mixProto.codecs = @[MixProtocolID]
+  mixProto.codecs = @[ProtoCodec(MixProtocolID)]
   mixProto.handler = proc(
-      conn: Connection, proto: string
+      conn: Connection, proto: ProtoCodec
   ) {.async: (raises: [CancelledError]).} =
     try:
       await mixProto.handleMixNodeConnection(conn)
