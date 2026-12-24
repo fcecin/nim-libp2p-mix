@@ -93,7 +93,9 @@ proc runHandler(
     await exitConn.close()
 
   var hasHandler: bool = false
-  for handler in self.switch.ms.handlers:
+  # This is a copy, because `mount` and `unmount` can change the list during an `await`.
+  let handlers = self.switch.ms.handlers
+  for handler in handlers:
     if codec in handler.protos:
       try:
         hasHandler = true
