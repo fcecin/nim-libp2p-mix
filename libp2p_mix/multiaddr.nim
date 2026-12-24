@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0 OR MIT
 # Copyright (c) Status Research & Development GmbH
 
-import results, sugar, sequtils, strutils
+import chronos, results, sugar, sequtils, strutils
 import ./serialization
 import stew/endians2
-import libp2p/[multicodec, multiaddress, peerid]
+import libp2p/[multicodec, multiaddress, nameresolving/nameresolver, peerid]
 
 const
   PeerIdByteLen = 39 # ed25519 and secp256k1 multihash length
   MinMultiAddrComponentLen = 2
   MaxMultiAddrComponentLen = 5 # quic + circuit relay
 
-# TODO: Add support for ipv6, dns, dns4,  ws/wss/sni support
+# TODO: Add support for ipv6 and ws/wss/sni
 
 proc getBaseTransport*(
     multiAddr: MultiAddress
@@ -33,6 +33,34 @@ proc getBaseTransport*(
     ok(sma[0 .. sma.len - baseP2PEndIdx].mapIt(it.tryGet()).foldl(a & b))
   except LPError as exc:
     err("Could not obtain base address: " & exc.msg)
+
+proc resolveMultiAddr*(
+    multiAddr: MultiAddress, resolver: NameResolver
+): Future[Result[MultiAddress, string]] {.async: (raises: [CancelledError]).} =
+  ## Returns `multiAddr` with an IPv4 address in place of its DNS name.
+  ## Call this before `multiAddrToBytes`, because a Sphinx hop has no space for a name.
+  ## The result is the first answer that has an IPv4 TCP or QUIC-v1 transport.
+  ## The other components, such as a circuit relay suffix, stay the same.
+  ## An address with no DNS name stays the same and needs no `resolver`.
+  if not multiAddr.containsDnsComponent():
+    return ok(multiAddr)
+  if resolver.isNil():
+    return err("no name resolver configured for DNS multiaddress")
+
+  let candidates =
+    try:
+      await resolver.resolveMAddress(multiAddr)
+    except MaError as exc:
+      return err("could not resolve DNS multiaddress: " & exc.msg)
+    except TransportAddressError as exc:
+      return err("could not resolve DNS multiaddress: " & exc.msg)
+
+  for candidate in candidates:
+    let transport = getBaseTransport(candidate).valueOr:
+      continue
+    if TCP_IP4.match(transport) or QUIC_V1_IP4.match(transport):
+      return ok(candidate)
+  err("no IPv4 TCP or QUIC-v1 address resolved from DNS multiaddress")
 
 proc multiAddrToBytes*(
     peerId: PeerId, multiAddr: MultiAddress

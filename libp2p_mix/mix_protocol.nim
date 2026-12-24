@@ -12,6 +12,7 @@ import
 import libp2p/protocols/protocol
 import libp2p/stream/[connection, lpstream]
 import libp2p/[switch, multicodec, peeraddrpolicy, peerinfo, varint]
+import libp2p/nameresolving/nameresolver
 import libp2p/crypto/crypto
 import nimcrypto/utils # burnMem
 import libp2p/utils/heartbeat
@@ -213,6 +214,19 @@ proc setLocalMultiAddr*(
     return err("invalid local multiaddress: " & error)
   mixProto.mixNodeInfo.multiAddr = multiAddr
   ok()
+
+proc resolveAndSetLocalMultiAddr*(
+    mixProto: MixProtocol, multiAddr: MultiAddress
+): Future[Result[MultiAddress, string]] {.async: (raises: [CancelledError]).} =
+  ## Like `setLocalMultiAddr`, for an address that can have a DNS name.
+  ## Returns the address that this node now uses, with an IPv4 address for the name.
+  ## After an error or a cancel, this node keeps the address that it had.
+  ## This resolves the name one time, so call it again when the DNS record changes.
+  ## Cancel a pending call and wait for it to finish before you set another address,
+  ## or it can replace that one.
+  let resolved = ?(await resolveMultiAddr(multiAddr, mixProto.switch.nameResolver))
+  ?mixProto.setLocalMultiAddr(resolved)
+  ok(resolved)
 
 proc surbCredsLen*(mixProto: MixProtocol): int =
   mixProto.surbStore.len
@@ -1298,6 +1312,9 @@ type DestinationType* = enum
 ## Represents the final target of a mixnet message.  
 ## contains the peer id and multiaddress of the destination node
 ## if the exit != destination  
+## The sender resolves a DNS name in the multiaddress again for each send.
+## The DNS query does not go through the mix network.
+## So the DNS server can see which destination this node sends to, and when.
 type MixDestination* = object
   peerId: PeerId
   case kind: DestinationType
@@ -1369,6 +1386,26 @@ proc sendLocal(
 
   # Note: the cover-traffic slot is claimed further down, immediately before
   # the packet is sent, so validation failures below never consume one.
+
+  # A DNS lookup can take seconds, so it ends before this send draws its path.
+  # A hop that leaves the pool during the lookup is then not on the path.
+  var
+    destination = destination
+    destinationInfo = destinationInfo
+  if destination.kind == ForwardAddr:
+    destination.address = (
+      await resolveMultiAddr(destination.address, mixProto.switch.nameResolver)
+    ).valueOr:
+      mix_messages_error.inc(labelValues = ["Entry", "INVALID_DEST"])
+      return err(fmt"Failed to resolve destination multiaddress: {error}")
+  elif destinationInfo.isSome:
+    destinationInfo.get().multiAddr = (
+      await resolveMultiAddr(
+        destinationInfo.get().multiAddr, mixProto.switch.nameResolver
+      )
+    ).valueOr:
+      mix_messages_error.inc(labelValues = ["Entry", "INVALID_DEST"])
+      return err("Invalid explicit Mix destination address: " & error)
 
   var logConfig = SendPacketLogConfig(logType: Entry)
   when defined(enable_mix_benchmarks):
@@ -1625,10 +1662,14 @@ proc send*(
   ## for the destination peer. With rotation disabled, the destination may
   ## be outside the pool. This send leaves the pool and peer store unchanged
   ## and excludes the destination when selecting the preceding hops.
+  ## A DNS name in the address is resolved as for a `MixDestination`.
   if service.len == 0:
     return err("Mix service must not be empty")
-  discard multiAddrToBytes(destination.peerId, destination.multiAddr).valueOr:
-    return err("Invalid explicit Mix destination address: " & error)
+  # An address with a DNS name has no encoding before the lookup.
+  # The lookup is in `sendLocal`, because `stop` cancels a pending `sendLocal`.
+  if not destination.multiAddr.containsDnsComponent():
+    discard multiAddrToBytes(destination.peerId, destination.multiAddr).valueOr:
+      return err("Invalid explicit Mix destination address: " & error)
   try:
     (
       await mixProto.sendInternal(
